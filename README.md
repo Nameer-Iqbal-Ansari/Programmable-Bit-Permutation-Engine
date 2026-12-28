@@ -13,7 +13,8 @@ The design supports runtime reconfiguration of bit ordering using a streamed con
 | Clock | 300 MHz |
 | Config word size | 64-bit |
 | Indices per config word | 6 (default) |
-| BRAM depth | 9 pages (configurable) |
+| BRAM depth | 9 pages (default, `PGM_DEPTH`) |
+| Input buffer word width | 32 (default, `WORD_W`) |
 | Latency | data captured T+1, BRAM pages read T+2…T+9, `done` at T+10, `data_out_valid_o` at T+12 |
 | Throughput | 1 data permutation per 1 µs, sustained, back-to-back capable |
 | Default state | Identity mapping (unprogrammed) |
