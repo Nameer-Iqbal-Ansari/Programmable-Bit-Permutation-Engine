@@ -19,7 +19,9 @@
 module bit_permuter #(
     parameter N               = 1024,
     parameter CFG_WIDTH       = 64,         // Config bus width
-    parameter NUM_IDC_PER_CFG = 6           // indices per cfg word
+    parameter NUM_IDC_PER_CFG = 6,          // indices per cfg word
+    parameter PGM_DEPTH       = 9,          // Depth of programed memory (pages)
+    parameter WORD_W          = 32          // input buffer word width (power of 2)
 )(
     input  logic                 clk_i,
     input  logic                 rst_n_i,
@@ -38,8 +40,16 @@ module bit_permuter #(
 
 localparam IDX_W       = $clog2(N);                                    // bit width of index
 localparam CFG_DEPTH   = N/NUM_IDC_PER_CFG + (N%NUM_IDC_PER_CFG != 0); // Number of configuration transactions
-localparam PGM_DEPTH   = 9;                                            // Depth of programed memory
-localparam NUM_IDC_PER_PGM = CFG_DEPTH/PGM_DEPTH;                      // Number of indexes per PGM mem
+localparam NUM_IDC_PER_PGM = CFG_DEPTH/PGM_DEPTH + (CFG_DEPTH%PGM_DEPTH != 0); // Number of indexes per PGM mem
+
+localparam WSEL_W      = $clog2(WORD_W);                               // bit select width inside a word (5 for WORD_W=32)
+localparam NUM_WORDS   = N/WORD_W + (N%WORD_W != 0);                   // input buffer words
+localparam PAD_N       = NUM_WORDS*WORD_W;                             // N rounded up to a whole word
+localparam BITS_PER_PGM = NUM_IDC_PER_PGM*NUM_IDC_PER_CFG;             // permuted bits produced per page
+localparam CFG_BITS    = IDX_W*NUM_IDC_PER_CFG;                        // used bits of a cfg word
+localparam PGM_W       = CFG_BITS*NUM_IDC_PER_PGM;                     // program page width
+localparam PGM_AW      = (PGM_DEPTH       <= 1) ? 1 : $clog2(PGM_DEPTH);
+localparam CFG_AW      = (NUM_IDC_PER_PGM <= 1) ? 1 : $clog2(NUM_IDC_PER_PGM);
 
 //////////////////////////////////////////////////////////////////////
 // SIGNALS DECLERATION
@@ -47,24 +57,27 @@ localparam NUM_IDC_PER_PGM = CFG_DEPTH/PGM_DEPTH;                      // Number
 
 // Shadow + BRAM storage
 (* ram_style = "block" *)
-logic [IDX_W-1:0]                                 cur_idx [0:NUM_IDC_PER_PGM*NUM_IDC_PER_CFG-1];
+logic [IDX_W-1:0]                                 cur_idx [0:BITS_PER_PGM-1];
 
 (* ram_style = "block" *)
-logic [IDX_W*NUM_IDC_PER_CFG*NUM_IDC_PER_PGM-1:0] program_st_data[0:PGM_DEPTH-1];
+logic [PGM_W-1:0]                                 program_st_data[0:PGM_DEPTH-1];
 
-logic [N/32-1:0]                                  input_buf [0:N/32-1]; // input buffering (word split)
+logic [WORD_W-1:0]                                input_buf [0:NUM_WORDS-1]; // input buffering (word split)
+logic [PAD_N-1:0]                                 data_in_pad;               // N zero padded to a whole word
 
-logic [IDX_W*NUM_IDC_PER_CFG*NUM_IDC_PER_PGM-1:0] program_rdata;
+logic [PGM_W-1:0]                                 program_rdata;
 
-logic [$clog2(NUM_IDC_PER_PGM)-1:0]               wr_ptr_cfg;       // program cfg pointer (cfg)
-logic [$clog2(PGM_DEPTH)-1:0]                     rd_ptr_cfg;       // prgoram page point (cfg)
+logic [CFG_AW-1:0]                                wr_ptr_cfg;       // program cfg pointer (cfg)
+logic [PGM_AW-1:0]                                rd_ptr_cfg;       // prgoram page point (cfg)
 
-logic [$clog2(PGM_DEPTH)-1:0]                     program_ld_cnt;                     // read pointer (program pages)
-logic [$clog2(PGM_DEPTH)-1:0]                     ld_cnt_d, ld_cnt_d_d, ld_cnt_d_d_d; // pipelined program pages addresses
+logic [PGM_AW-1:0]                                program_ld_cnt;                     // read pointer (program pages)
+logic [PGM_AW-1:0]                                ld_cnt_d, ld_cnt_d_d, ld_cnt_d_d_d; // pipelined program pages addresses
 
-logic [NUM_IDC_PER_PGM*NUM_IDC_PER_CFG-1:0]       result_shift;
+logic [BITS_PER_PGM-1:0]                          result_shift;
 
-logic [$clog2(PGM_DEPTH)-1:0]                     program_st_cnt;
+logic [PGM_DEPTH*BITS_PER_PGM-1:0]                data_out_full; // whole pages, trimmed to N on the port
+
+logic [PGM_AW-1:0]                                program_st_cnt;
 
 logic                                             store_program; // trigger BRAM write
 logic                                             read_program;  // trigger BRAM read
@@ -119,8 +132,8 @@ end
 ////////// pack cfg stream into shift register (temperary storage) //////
 always_ff @(posedge clk_i) begin
     if (cfg_valid_i && cfg_ready_o)
-        program_st_data[rd_ptr_cfg] <= {cfg_data_i[59:0],
-                                        program_st_data[rd_ptr_cfg][IDX_W*NUM_IDC_PER_CFG*NUM_IDC_PER_PGM-1:60]};
+        program_st_data[rd_ptr_cfg] <= {cfg_data_i[CFG_BITS-1:0],
+                                        program_st_data[rd_ptr_cfg][PGM_W-1:CFG_BITS]};
 end
 
 //////////////////////////////////////////////////////////////////////
@@ -128,8 +141,8 @@ end
 //////////////////////////////////////////////////////////////////////
 
 Block_RAM #(
-    .DATA_WIDTH (IDX_W*NUM_IDC_PER_CFG*NUM_IDC_PER_PGM), // 10*6*19
-    .DEPTH      (PGM_DEPTH                             ) // 9
+    .DATA_WIDTH (PGM_W    ), // IDX_W * NUM_IDC_PER_CFG * NUM_IDC_PER_PGM
+    .DEPTH      (PGM_DEPTH)
 ) pgm_bram_1 (
     .clk   (clk_i                          ),
     .we    (store_program                  ),
@@ -146,6 +159,12 @@ Block_RAM #(
 /////// read enable when program being loaded for permutation ///////////
 assign read_program = !(program_ld_cnt == 0);
 
+/////// zero pad the input up to a whole number of words /////////////////
+always_comb begin
+    data_in_pad          = '0;
+    data_in_pad[N-1:0]   = data_in_i;
+end
+
 ////////////////////////// DATA INPUT ///////////////////////////////////
 always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
@@ -155,9 +174,9 @@ always_ff @(posedge clk_i) begin
         if (data_in_valid_i) begin
             busy <= 1;
 
-            // split 32-bit words
-            for (int i = 0; i < N/32; i++)
-                input_buf[i] <= data_in_i[i*32 +: 32];
+            // split into WORD_W-bit words
+            for (int i = 0; i < NUM_WORDS; i++)
+                input_buf[i] <= data_in_pad[i*WORD_W +: WORD_W];
 
             program_ld_cnt <= program_ld_cnt + 1;
         end
@@ -178,11 +197,11 @@ always_ff @(posedge clk_i) ld_cnt_d_d_d <= ld_cnt_d_d;
 ////////////////////////// INDEX GENERATION /////////////////////////////
 always_ff @(posedge clk_i) begin
     if (busy) begin
-        // calculation for all the indexs per program page (114 indexes per program page)
-        for (int i = 0; i < NUM_IDC_PER_PGM*NUM_IDC_PER_CFG; i++) begin
+        // calculation for all the indexs per program page (BITS_PER_PGM indexes per program page)
+        for (int i = 0; i < BITS_PER_PGM; i++) begin
             cur_idx[i] <= programmed ?
                           program_rdata[i*IDX_W +: IDX_W] :
-                          IDX_W'((ld_cnt_d*NUM_IDC_PER_PGM*NUM_IDC_PER_CFG)+i); // Default config when not programmed for once
+                          IDX_W'((ld_cnt_d*BITS_PER_PGM)+i); // Default config when not programmed for once
         end
     end
 end
@@ -192,8 +211,9 @@ always_ff @(posedge clk_i) begin
     if (!rst_n_i)
         result_shift <= '0;
     else begin
-        for (int i = 0; i < NUM_IDC_PER_PGM*NUM_IDC_PER_CFG; i++) begin
-            result_shift[i] <= input_buf[cur_idx[i][9:5]][cur_idx[i][4:0]]; //32x32 bit selection
+        for (int i = 0; i < BITS_PER_PGM; i++) begin
+            // [IDX_W-1:WSEL_W] is [9:5] and [WSEL_W-1:0] is [4:0] at N=1024, WORD_W=32
+            result_shift[i] <= input_buf[cur_idx[i][IDX_W-1:WSEL_W]][cur_idx[i][WSEL_W-1:0]]; // NUM_WORDS x WORD_W bit selection
         end
     end
 end
@@ -201,23 +221,20 @@ end
 ///////////////////////// OUTPUT PACKING ////////////////////////////////
 always_ff @(posedge clk_i) begin
     if (!rst_n_i)
-        data_out_o <= '0;
+        data_out_full <= '0;
     else begin
-        // setting all 114 permuted bits into out
-        case (ld_cnt_d_d_d)
-            0: data_out_o[113:0]    <= result_shift;
-            1: data_out_o[227:114]  <= result_shift;
-            2: data_out_o[341:228]  <= result_shift;
-            3: data_out_o[455:342]  <= result_shift;
-            4: data_out_o[569:456]  <= result_shift;
-            5: data_out_o[683:570]  <= result_shift;
-            6: data_out_o[797:684]  <= result_shift;
-            7: data_out_o[911:798]  <= result_shift;
-            8: data_out_o[1023:912] <= result_shift;
-            default: data_out_o[113:0] <= result_shift;
-        endcase
+        // setting all BITS_PER_PGM permuted bits of the current page into out
+        for (int p = 0; p < PGM_DEPTH; p++)
+            if (ld_cnt_d_d_d == p)
+                data_out_full[p*BITS_PER_PGM +: BITS_PER_PGM] <= result_shift;
+
+        if (ld_cnt_d_d_d >= PGM_DEPTH) // default branch of the original case
+            data_out_full[0 +: BITS_PER_PGM] <= result_shift;
     end
 end
+
+///////// page slots past N are left unconnected and trimmed //////////////
+assign data_out_o = data_out_full[N-1:0];
 
 ////////////////////////// DONE FLAG ////////////////////////////////////
 always_ff @(posedge clk_i) begin
